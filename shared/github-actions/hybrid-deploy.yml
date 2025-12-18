@@ -1,0 +1,299 @@
+# Hybrid Deployment Workflow
+# Deploys to Fargate, EC2 Spot, or Lambda based on service configuration
+
+name: Hybrid Deploy
+
+on:
+  push:
+    branches:
+      - 'dev'
+      - 'qa'
+      - 'staging-*'
+      - 'production-*'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options:
+          - dev
+          - qa
+          - staging
+          - production
+
+permissions:
+  id-token: write   # Required for OIDC
+  contents: read
+
+jobs:
+  parse-environment:
+    runs-on: ubuntu-latest
+    outputs:
+      env: ${{ steps.parse.outputs.env }}
+      client: ${{ steps.parse.outputs.client }}
+      deploy_platform: ${{ steps.parse.outputs.deploy_platform }}
+      
+    steps:
+      - name: Parse branch/environment
+        id: parse
+        run: |
+          BRANCH="${{ github.ref_name }}"
+          
+          # Parse environment and client from branch name
+          if [[ "$BRANCH" == "dev" ]]; then
+            echo "env=dev" >> $GITHUB_OUTPUT
+            echo "client=internal" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == "qa" ]]; then
+            echo "env=qa" >> $GITHUB_OUTPUT
+            echo "client=internal" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == staging-* ]]; then
+            echo "env=staging" >> $GITHUB_OUTPUT
+            echo "client=${BRANCH#staging-}" >> $GITHUB_OUTPUT
+          elif [[ "$BRANCH" == production-* ]]; then
+            echo "env=production" >> $GITHUB_OUTPUT
+            echo "client=${BRANCH#production-}" >> $GITHUB_OUTPUT
+          fi
+          
+          # Determine deployment platform based on service
+          # This should be configured per service
+          # For now, default to fargate
+          echo "deploy_platform=fargate" >> $GITHUB_OUTPUT
+
+  build-and-push:
+    needs: parse-environment
+    runs-on: ubuntu-latest
+    outputs:
+      image_uri: ${{ steps.image.outputs.uri }}
+      
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+          role-session-name: GitHubActions-${{ github.run_id }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Get service name
+        id: service
+        run: |
+          # Extract service name from repository
+          SERVICE_NAME="${{ github.event.repository.name }}"
+          echo "name=$SERVICE_NAME" >> $GITHUB_OUTPUT
+
+      - name: Build Docker image
+        id: build
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          SERVICE_NAME: ${{ steps.service.outputs.name }}
+          ENV: ${{ needs.parse-environment.outputs.env }}
+          CLIENT: ${{ needs.parse-environment.outputs.client }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          # Determine Dockerfile
+          if [ -f "Dockerfile.production" ]; then
+            DOCKERFILE="Dockerfile.production"
+          else
+            DOCKERFILE="Dockerfile"
+          fi
+          
+          # Build image
+          IMAGE_URI="${ECR_REGISTRY}/${CLIENT}-${ENV}-${SERVICE_NAME}"
+          
+          docker build \
+            -f $DOCKERFILE \
+            -t $IMAGE_URI:$IMAGE_TAG \
+            -t $IMAGE_URI:latest \
+            -t $IMAGE_URI:${ENV}-${CLIENT} \
+            .
+          
+          echo "uri=$IMAGE_URI" >> $GITHUB_OUTPUT
+          echo "tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+      - name: Push to ECR
+        env:
+          IMAGE_URI: ${{ steps.build.outputs.uri }}
+          IMAGE_TAG: ${{ steps.build.outputs.tag }}
+          ENV: ${{ needs.parse-environment.outputs.env }}
+          CLIENT: ${{ needs.parse-environment.outputs.client }}
+        run: |
+          # Push all tags
+          docker push $IMAGE_URI:$IMAGE_TAG
+          docker push $IMAGE_URI:latest
+          docker push $IMAGE_URI:${ENV}-${CLIENT}
+          
+          echo "✅ Pushed image: $IMAGE_URI:$IMAGE_TAG"
+
+  deploy-fargate:
+    needs: [parse-environment, build-and-push]
+    if: needs.parse-environment.outputs.deploy_platform == 'fargate'
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Deploy to ECS Fargate (Blue/Green)
+        env:
+          SERVICE_NAME: ${{ github.event.repository.name }}
+          ENV: ${{ needs.parse-environment.outputs.env }}
+          CLIENT: ${{ needs.parse-environment.outputs.client }}
+          IMAGE_URI: ${{ needs.build-and-push.outputs.image_uri }}:${{ github.sha }}
+        run: |
+          CLUSTER="${CLIENT}-${ENV}-fargate"
+          SERVICE="${CLIENT}-${ENV}-fargate-${SERVICE_NAME}"
+          FAMILY="${CLIENT}-${ENV}-fargate-${SERVICE_NAME}"
+          
+          # Get current task definition
+          TASK_DEF=$(aws ecs describe-task-definition --task-definition $FAMILY --query 'taskDefinition')
+          
+          # Update image in task definition
+          NEW_TASK_DEF=$(echo $TASK_DEF | jq --arg IMAGE "$IMAGE_URI" \
+            '.containerDefinitions[0].image = $IMAGE | 
+             del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)')
+          
+          # Register new task definition
+          NEW_TASK_INFO=$(aws ecs register-task-definition --cli-input-json "$NEW_TASK_DEF")
+          NEW_TASK_ARN=$(echo $NEW_TASK_INFO | jq -r '.taskDefinition.taskDefinitionArn')
+          
+          echo "✅ Registered new task definition: $NEW_TASK_ARN"
+          
+          # Trigger CodeDeploy Blue/Green deployment
+          CODEDEPLOY_APP="cd-${CLIENT}-${ENV}"
+          DEPLOYMENT_GROUP="${SERVICE_NAME}-${CLIENT}-${ENV}-dg"
+          
+          # Create AppSpec for CodeDeploy
+          cat > appspec.json <<EOF
+          {
+            "version": 1,
+            "Resources": [{
+              "TargetService": {
+                "Type": "AWS::ECS::Service",
+                "Properties": {
+                  "TaskDefinition": "$NEW_TASK_ARN",
+                  "LoadBalancerInfo": {
+                    "ContainerName": "$SERVICE_NAME",
+                    "ContainerPort": ${{ secrets.CONTAINER_PORT || 4000 }}
+                  }
+                }
+              }
+            }]
+          }
+          EOF
+          
+          # Create deployment
+          DEPLOYMENT_ID=$(aws deploy create-deployment \
+            --application-name $CODEDEPLOY_APP \
+            --deployment-group-name $DEPLOYMENT_GROUP \
+            --revision "{\"revisionType\":\"AppSpecContent\",\"appSpecContent\":{\"content\":\"$(cat appspec.json | jq -c .)\"\ }}" \
+            --query 'deploymentId' \
+            --output text)
+          
+          echo "✅ Blue/Green deployment started: $DEPLOYMENT_ID"
+          echo "deployment_id=$DEPLOYMENT_ID" >> $GITHUB_OUTPUT
+
+  deploy-ec2-spot:
+    needs: [parse-environment, build-and-push]
+    if: needs.parse-environment.outputs.deploy_platform == 'ec2spot'
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Deploy to ECS on EC2 Spot (Rolling)
+        env:
+          SERVICE_NAME: ${{ github.event.repository.name }}
+          ENV: ${{ needs.parse-environment.outputs.env }}
+          CLIENT: ${{ needs.parse-environment.outputs.client }}
+          IMAGE_URI: ${{ needs.build-and-push.outputs.image_uri }}:${{ github.sha }}
+        run: |
+          CLUSTER="${CLIENT}-${ENV}-ec2"
+          SERVICE="${CLIENT}-${ENV}-ec2-${SERVICE_NAME}"
+          
+          # Update service (rolling update)
+          aws ecs update-service \
+            --cluster $CLUSTER \
+            --service $SERVICE \
+            --force-new-deployment
+          
+          echo "✅ Rolling deployment started for EC2 Spot service"
+
+  deploy-lambda:
+    needs: [parse-environment, build-and-push]
+    if: needs.parse-environment.outputs.deploy_platform == 'lambda'
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Deploy to Lambda
+        env:
+          SERVICE_NAME: ${{ github.event.repository.name }}
+          ENV: ${{ needs.parse-environment.outputs.env }}
+          CLIENT: ${{ needs.parse-environment.outputs.client }}
+          IMAGE_URI: ${{ needs.build-and-push.outputs.image_uri }}:${{ github.sha }}
+        run: |
+          FUNCTION_NAME="${CLIENT}-${ENV}-lambda-${SERVICE_NAME}"
+          
+          # Update Lambda function
+          aws lambda update-function-code \
+            --function-name $FUNCTION_NAME \
+            --image-uri $IMAGE_URI
+          
+          echo "✅ Lambda function updated"
+          
+          # Wait for update to complete
+          aws lambda wait function-updated \
+            --function-name $FUNCTION_NAME
+          
+          # Update alias to point to latest
+          aws lambda update-alias \
+            --function-name $FUNCTION_NAME \
+            --name $ENV \
+            --function-version \$LATEST
+          
+          echo "✅ Lambda alias updated"
+
+  notify:
+    needs: [parse-environment, build-and-push, deploy-fargate, deploy-ec2-spot, deploy-lambda]
+    if: always()
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Slack Notification
+        uses: slackapi/slack-github-action@v1
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "Deployment ${{ job.status }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Hybrid Deployment ${{ job.status == 'success' && '✅' || '❌' }}*\n*Service:* ${{ github.event.repository.name }}\n*Environment:* ${{ needs.parse-environment.outputs.env }}\n*Client:* ${{ needs.parse-environment.outputs.client }}\n*Platform:* ${{ needs.parse-environment.outputs.deploy_platform }}\n*Commit:* ${{ github.sha }}"
+                  }
+                }
+              ]
+            }
+
